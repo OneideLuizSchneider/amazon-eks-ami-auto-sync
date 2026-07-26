@@ -14,9 +14,9 @@ name: upstream-sync
 
 on:
   schedule:
-    # 06:00 UTC daily. Upstream ships an AMI release roughly every 1-2 weeks at
-    # unpredictable times; a daily poll bounds the detection lag at 24h.
-    - cron: "0 6 * * *"
+    # Mondays at 06:00 UTC. Upstream ships an AMI release roughly every 1-2
+    # weeks, so a weekly poll picks one up within a few days of publication.
+    - cron: "0 6 * * 1"
 
   workflow_dispatch:
     inputs:
