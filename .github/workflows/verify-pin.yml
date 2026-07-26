@@ -1,0 +1,73 @@
+name: verify-pin
+
+# Guards the submodule pointer on human-authored PRs and on manual bumps.
+#
+# Note: PRs opened by upstream-sync.yml use GITHUB_TOKEN, and GitHub does not
+# fire `pull_request` events for token-authored PRs. That path is covered by the
+# inline "Self-check the new pin" step in upstream-sync.yml instead. Swap
+# GITHUB_TOKEN for a fine-grained PAT or GitHub App token there if you want this
+# workflow to show up as a required check on the automated PRs too.
+
+on:
+  pull_request:
+    paths:
+      - ".upstream-release.json"
+      - ".gitmodules"
+      - "amazon-eks-ami"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SUBMODULE_PATH: amazon-eks-ami
+  STATE_FILE: .upstream-release.json
+
+jobs:
+  verify:
+    name: Validate pinned upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Pin matches a published, non-prerelease upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          repo="$(jq -er '.repository' "${STATE_FILE}")"
+          tag="$(jq -er '.tag'        "${STATE_FILE}")"
+          declared="$(jq -er '.commit' "${STATE_FILE}")"
+          pinned="$(git rev-parse "HEAD:${SUBMODULE_PATH}")"
+
+          [[ "${pinned}" == "${declared}" ]] \
+            || { echo "::error::gitlink ${pinned} != ${STATE_FILE} commit ${declared}"; exit 1; }
+
+          actual="$(gh api "repos/${repo}/commits/${tag}" --jq '.sha')"
+          [[ "${pinned}" == "${actual}" ]] \
+            || { echo "::error::gitlink ${pinned} is not the commit behind ${tag} (${actual})"; exit 1; }
+
+          release="$(gh api "repos/${repo}/releases/tags/${tag}")"
+          [[ "$(jq -r '.draft'      <<<"${release}")" == "false" ]] \
+            || { echo "::error::${tag} is a draft release"; exit 1; }
+          [[ "$(jq -r '.prerelease' <<<"${release}")" == "false" ]] \
+            || { echo "::error::${tag} is a prerelease"; exit 1; }
+
+          echo "OK: ${repo}@${tag} == ${pinned} (published, stable)"
+
+      - name: Submodule URL and commit actually resolve
+        run: |
+          set -euo pipefail
+
+          # Partial clone: full history graph, no file contents. Fast, and unlike
+          # --depth 1 it works for a commit that is no longer the branch tip.
+          git submodule update --init --filter=blob:none "${SUBMODULE_PATH}"
+
+          resolved="$(git -C "${SUBMODULE_PATH}" rev-parse HEAD)"
+          echo "Checked out ${SUBMODULE_PATH} at ${resolved}"

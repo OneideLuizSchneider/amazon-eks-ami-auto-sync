@@ -1,0 +1,261 @@
+name: upstream-sync
+
+# Watches awslabs/amazon-eks-ami for new *stable* releases and opens a PR that
+# moves the `amazon-eks-ami` submodule pointer.
+#
+# Design notes:
+#   - Upstream is never cloned or downloaded. The release SHA comes from the
+#     GitHub API via `gh`, and the submodule gitlink is rewritten in the index
+#     with `git update-index --cacheinfo`. Runner network cost: a few KB of JSON.
+#   - `actions/checkout` runs with `submodules: false`, so the 53 MB upstream
+#     tree is never materialised either.
+#   - Branch names are derived from the release tag, so re-running the workflow
+#     is idempotent: same release -> same branch -> no duplicate PRs.
+
+on:
+  schedule:
+    # 06:00 UTC daily. Upstream ships an AMI release roughly every 1-2 weeks at
+    # unpredictable times; a daily poll bounds the detection lag at 24h.
+    - cron: "0 6 * * *"
+
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pin a specific upstream release tag (blank = latest stable release)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: awslabs/amazon-eks-ami
+  SUBMODULE_PATH: amazon-eks-ami
+  STATE_FILE: .upstream-release.json
+
+jobs:
+  sync:
+    name: Pin latest upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout (metadata only, submodule left unfetched)
+        uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Resolve latest stable upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${INPUT_TAG:-}" ]]; then
+            endpoint="repos/${UPSTREAM_REPO}/releases/tags/${INPUT_TAG}"
+          else
+            # /releases/latest is defined by GitHub as the most recent
+            # non-draft, non-prerelease release. The explicit guard below is
+            # belt-and-braces, and is what protects the manual-dispatch path.
+            endpoint="repos/${UPSTREAM_REPO}/releases/latest"
+          fi
+
+          release="$(gh api "${endpoint}")"
+
+          tag="$(jq -er '.tag_name'     <<<"${release}")"
+          draft="$(jq -r '.draft'      <<<"${release}")"
+          prerelease="$(jq -r '.prerelease' <<<"${release}")"
+          published="$(jq -er '.published_at' <<<"${release}")"
+          release_url="$(jq -er '.html_url'   <<<"${release}")"
+
+          if [[ "${draft}" != "false" || "${prerelease}" != "false" ]]; then
+            echo "::notice title=Skipped::${tag} is a draft or prerelease - not syncing"
+            echo "proceed=false" >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # The /commits/{ref} endpoint dereferences both lightweight and
+          # annotated tags down to a commit SHA.
+          sha="$(gh api "repos/${UPSTREAM_REPO}/commits/${tag}" --jq '.sha')"
+
+          {
+            echo "proceed=true"
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+            echo "published=${published}"
+            echo "release_url=${release_url}"
+          } >>"${GITHUB_OUTPUT}"
+
+          echo "Latest stable upstream release: ${tag} -> ${sha}"
+
+      - name: Compare against currently pinned revision
+        id: compare
+        if: steps.release.outputs.proceed == 'true'
+        env:
+          NEW_TAG: ${{ steps.release.outputs.tag }}
+          NEW_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          # Reads the gitlink straight out of the commit - no submodule needed.
+          current_sha="$(git rev-parse "HEAD:${SUBMODULE_PATH}" 2>/dev/null || true)"
+          current_tag="$(jq -r '.tag // ""' "${STATE_FILE}" 2>/dev/null || true)"
+
+          echo "pinned: ${current_tag:-<none>} (${current_sha:-<none>})"
+          echo "latest: ${NEW_TAG} (${NEW_SHA})"
+
+          if [[ "${current_sha}" == "${NEW_SHA}" ]]; then
+            echo "::notice title=Up to date::Already pinned to ${NEW_TAG}"
+            echo "changed=false" >>"${GITHUB_OUTPUT}"
+          else
+            {
+              echo "changed=true"
+              echo "current_tag=${current_tag}"
+              echo "current_sha=${current_sha}"
+            } >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: Repoint submodule and commit
+        id: bump
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          NEW_TAG: ${{ steps.release.outputs.tag }}
+          NEW_SHA: ${{ steps.release.outputs.sha }}
+          PUBLISHED: ${{ steps.release.outputs.published }}
+          RELEASE_URL: ${{ steps.release.outputs.release_url }}
+        run: |
+          set -euo pipefail
+
+          branch="chore/upstream-${NEW_TAG}"
+          echo "branch=${branch}" >>"${GITHUB_OUTPUT}"
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --force-create "${branch}"
+
+          # 160000 is git's file mode for a submodule entry. Writing the index
+          # entry directly repoints the submodule without fetching a byte of it.
+          git update-index --add --cacheinfo "160000,${NEW_SHA},${SUBMODULE_PATH}"
+
+          jq -n \
+            --arg repository  "${UPSTREAM_REPO}" \
+            --arg tag         "${NEW_TAG}" \
+            --arg commit      "${NEW_SHA}" \
+            --arg published   "${PUBLISHED}" \
+            --arg release_url "${RELEASE_URL}" \
+            '{
+               repository:   $repository,
+               tag:          $tag,
+               commit:       $commit,
+               published_at: $published,
+               release_url:  $release_url
+             }' >"${STATE_FILE}"
+
+          git add "${STATE_FILE}"
+          git commit \
+            --message "chore(upstream): pin ${SUBMODULE_PATH} to ${NEW_TAG}" \
+            --message "Release: ${RELEASE_URL}" \
+            --message "Commit:  ${NEW_SHA}"
+
+      - name: Self-check the new pin
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          # PRs opened with GITHUB_TOKEN do not trigger `pull_request` workflows,
+          # so the pin is validated here, inline, before the PR is opened.
+          pinned="$(git rev-parse "HEAD:${SUBMODULE_PATH}")"
+          declared="$(jq -er '.commit' "${STATE_FILE}")"
+          actual="$(gh api "repos/${UPSTREAM_REPO}/commits/${NEW_TAG}" --jq '.sha')"
+
+          [[ "${pinned}" == "${declared}" ]] \
+            || { echo "::error::gitlink ${pinned} != ${STATE_FILE} commit ${declared}"; exit 1; }
+          [[ "${pinned}" == "${actual}" ]] \
+            || { echo "::error::gitlink ${pinned} is not the commit behind ${NEW_TAG} (${actual})"; exit 1; }
+
+          echo "OK: ${SUBMODULE_PATH} pinned to ${UPSTREAM_REPO}@${NEW_TAG} (${pinned})"
+
+      - name: Push branch
+        id: push
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          BRANCH: ${{ steps.bump.outputs.branch }}
+        run: |
+          set -euo pipefail
+
+          # The branch content is deterministic for a given tag, so if it is
+          # already on origin there is nothing to add - and nothing to force.
+          if git ls-remote --exit-code --heads origin "${BRANCH}" >/dev/null 2>&1; then
+            echo "::notice title=Branch exists::${BRANCH} is already on origin"
+          else
+            git push --set-upstream origin "${BRANCH}"
+          fi
+
+      - name: Open pull request
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.bump.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
+          NEW_TAG: ${{ steps.release.outputs.tag }}
+          NEW_SHA: ${{ steps.release.outputs.sha }}
+          RELEASE_URL: ${{ steps.release.outputs.release_url }}
+          CURRENT_TAG: ${{ steps.compare.outputs.current_tag }}
+        run: |
+          set -euo pipefail
+
+          existing="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "${existing}" ]]; then
+            echo "::notice title=PR exists::#${existing} is already open for ${BRANCH}"
+            exit 0
+          fi
+
+          if [[ -n "${CURRENT_TAG}" ]]; then
+            changes_url="https://github.com/${UPSTREAM_REPO}/compare/${CURRENT_TAG}...${NEW_TAG}"
+          else
+            changes_url="https://github.com/${UPSTREAM_REPO}/commits/${NEW_TAG}"
+          fi
+
+          gh label create upstream-sync \
+            --color 0E8A16 \
+            --description "Automated upstream release pin" 2>/dev/null || true
+
+          body="$(cat <<EOF
+          ## \`${UPSTREAM_REPO}\` -> \`${NEW_TAG}\`
+
+          | | |
+          | --- | --- |
+          | Previous | \`${CURRENT_TAG:-none}\` |
+          | New | [\`${NEW_TAG}\`](${RELEASE_URL}) |
+          | Commit | \`${NEW_SHA}\` |
+
+          **Upstream changes:** ${changes_url}
+
+          This PR moves the \`${SUBMODULE_PATH}\` submodule pointer and updates
+          \`${STATE_FILE}\`. No vendored files change, so the diff stays reviewable.
+
+          The pin was validated against the GitHub API before this PR was opened:
+          the commit is the tip of \`${NEW_TAG}\`, and \`${NEW_TAG}\` is a published,
+          non-prerelease release.
+
+          <sub>Opened by \`.github/workflows/upstream-sync.yml\`.</sub>
+          EOF
+          )"
+
+          gh pr create \
+            --base  "${BASE}" \
+            --head  "${BRANCH}" \
+            --title "chore(upstream): amazon-eks-ami ${CURRENT_TAG:-none} -> ${NEW_TAG}" \
+            --body  "${body}" \
+            --label upstream-sync
