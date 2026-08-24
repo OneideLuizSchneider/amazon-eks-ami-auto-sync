@@ -1,7 +1,7 @@
 {
   "repository": "awslabs/amazon-eks-ami",
-  "tag": "v20260724",
-  "commit": "81fec2e895854f599974fe4d3d72f61c0a9aaffa",
-  "published_at": "2026-07-24T13:01:10Z",
-  "release_url": "https://github.com/awslabs/amazon-eks-ami/releases/tag/v20260724"
+  "tag": "v20260818",
+  "commit": "e0caac851af0cf3a6d380b42a4c20aeda0d81bf7",
+  "published_at": "2026-08-19T22:20:02Z",
+  "release_url": "https://github.com/awslabs/amazon-eks-ami/releases/tag/v20260818"
 }
